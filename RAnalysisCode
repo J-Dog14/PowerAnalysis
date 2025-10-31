@@ -1,0 +1,183 @@
+import sqlite3
+import os
+import numpy as np
+import pandas as pd
+from sklearn.feature_extraction.text import TfidfVectorizer
+from scipy.stats import pearsonr
+import seaborn as sns
+import re
+import matplotlib.pyplot as plt
+
+project_dir = os.path.dirname(os.path.abspath(__file__))
+db_path = os.path.join(project_dir, 'power_analysis_2.db')
+
+if not os.path.exists(db_path):
+    raise FileNotFoundError(f"Database not found at {db_path}")
+
+conn = sqlite3.connect(db_path)
+query = "SELECT pitch_id, comments, foot_contact, release_time, release_100ms, pelvis_peak_power, pelvis_time_to_peak, pelvis_auc, shoulder_peak_power, shoulder_time_to_peak, shoulder_auc, elbow_peak_power, elbow_time_to_peak, elbow_auc, power_curve_peak_power, power_curve_time_to_peak, power_curve_auc, fs1_peak_power, fs1_time_to_peak, fs1_auc FROM Pitches"
+try:
+    df = pd.read_sql_query(query, conn)
+    # Aggregate TimeSeriesData to get one value per pitch for the specified columns
+    ts_query = """
+        SELECT
+            pitch_id,
+            AVG(power_mag) AS power_mag,
+            AVG(power_all_x) AS power_all_x,
+            AVG(power_all_y) AS power_all_y,
+            AVG(power_all_z) AS power_all_z,
+            AVG(center_of_mass_vel2_x) AS center_of_mass_vel2_x,
+            AVG(center_of_mass_vel2_y) AS center_of_mass_vel2_y,
+            AVG(center_of_mass_vel2_z) AS center_of_mass_vel2_z
+        FROM TimeSeriesData
+        GROUP BY pitch_id
+    """
+    ts_df = pd.read_sql_query(ts_query, conn)
+    df = df.merge(ts_df, on='pitch_id', how='left')
+finally:
+    conn.close()
+
+vectorizer = TfidfVectorizer(stop_words='english', max_features=1)
+comments_series = df['comments'].fillna('') if 'comments' in df.columns else pd.Series([], dtype=str)
+tfidf_matrix = vectorizer.fit_transform(comments_series)
+
+df['comment_rep'] = tfidf_matrix.toarray()[:, 0]
+
+# Build full correlation matrix using provided Index and Cols, mapping 'comments' to 'comment_rep'
+Index = ['comments','foot_contact', 'release_time', 'release_100ms', 'pelvis_peak_power', 'pelvis_time_to_peak', 'pelvis_auc', 'shoulder_peak_power', 'shoulder_time_to_peak', 'shoulder_auc', 'elbow_peak_power', 'elbow_time_to_peak', 'elbow_auc', 'power_curve_peak_power', 'power_curve_time_to_peak', 'power_curve_auc', 'fs1_peak_power', 'fs1_time_to_peak', 'fs1_auc', 'power_mag', 'power_all_x', 'power_all_y', 'power_all_z', 'center_of_mass_vel2_x', 'center_of_mass_vel2_y', 'center_of_mass_vel2_z']
+Cols = ['comments','foot_contact', 'release_time', 'release_100ms', 'pelvis_peak_power', 'pelvis_time_to_peak', 'pelvis_auc', 'shoulder_peak_power', 'shoulder_time_to_peak', 'shoulder_auc', 'elbow_peak_power', 'elbow_time_to_peak', 'elbow_auc', 'power_curve_peak_power', 'power_curve_time_to_peak', 'power_curve_auc', 'fs1_peak_power', 'fs1_time_to_peak', 'fs1_auc', 'power_mag', 'power_all_x', 'power_all_y', 'power_all_z', 'center_of_mass_vel2_x', 'center_of_mass_vel2_y', 'center_of_mass_vel2_z']
+
+def get_series(var_name: str) -> np.ndarray:
+    if var_name == 'comments':
+        return df['comment_rep'].to_numpy(dtype=float)
+    return pd.to_numeric(df[var_name], errors='coerce').to_numpy()
+
+matrix = np.full((len(Index), len(Cols)), np.nan, dtype=float)
+for i, row_var in enumerate(Index):
+    x = get_series(row_var)
+    for j, col_var in enumerate(Cols):
+        y = get_series(col_var)
+        mask = ~np.isnan(x) & ~np.isnan(y)
+        if mask.sum() >= 2 and np.std(x[mask]) > 0 and np.std(y[mask]) > 0:
+            r, _ = pearsonr(x[mask], y[mask])
+            matrix[i, j] = r
+
+heatmap_df = pd.DataFrame(matrix, index=Index, columns=Cols)
+plt.figure(figsize=(10, 8))
+sns.heatmap(heatmap_df, annot=True, cmap='coolwarm', center=0)
+plt.title('Correlation Heatmap (All Variables)')
+plt.tight_layout()
+plt.show()
+
+# Heatmap for pitches with velocity > 95.0
+# Determine velocity series strictly from numbers present in 'comments'
+velocity_series = None
+if 'comments' in df.columns:
+    def parse_first_number(text: str):
+        if not isinstance(text, str):
+            return np.nan
+        nums = re.findall(r"\d+(?:\.\d+)?", text)
+        if not nums:
+            return np.nan
+        # choose the largest number in the comment to better capture mph-like values
+        return float(max(nums, key=lambda s: float(s)))
+    velocity_series = df['comments'].apply(parse_first_number)
+
+if velocity_series is not None:
+    df_vel = df.copy()
+    df_vel['__velocity__'] = velocity_series
+    df_above = df_vel[df_vel['__velocity__'] > 95.0]
+
+    if len(df_above) >= 2:
+        def get_series_above(var_name: str) -> np.ndarray:
+            if var_name == 'comments':
+                return df_above['comment_rep'].to_numpy(dtype=float)
+            return pd.to_numeric(df_above[var_name], errors='coerce').to_numpy()
+
+        matrix_above = np.full((len(Index), len(Cols)), np.nan, dtype=float)
+        for i, row_var in enumerate(Index):
+            x = get_series_above(row_var)
+            for j, col_var in enumerate(Cols):
+                y = get_series_above(col_var)
+                mask = ~np.isnan(x) & ~np.isnan(y)
+                if mask.sum() >= 2 and np.std(x[mask]) > 0 and np.std(y[mask]) > 0:
+                    r, _ = pearsonr(x[mask], y[mask])
+                    matrix_above[i, j] = r
+
+        heatmap_df_above = pd.DataFrame(matrix_above, index=Index, columns=Cols)
+        plt.figure(figsize=(10, 8))
+        sns.heatmap(heatmap_df_above, annot=True, cmap='coolwarm', center=0)
+        plt.title('Correlation Heatmap (Velocity > 95.0)')
+        plt.tight_layout()
+        plt.show()
+
+# Heatmap for pitches with velocity > 90.0 (parsed from comments)
+if velocity_series is not None:
+    df_vel90 = df.copy()
+    df_vel90['__velocity__'] = velocity_series
+    df_above90 = df_vel90[df_vel90['__velocity__'] > 90.0]
+
+    if len(df_above90) >= 2:
+        def get_series_above90(var_name: str) -> np.ndarray:
+            if var_name == 'comments':
+                return df_above90['comment_rep'].to_numpy(dtype=float)
+            return pd.to_numeric(df_above90[var_name], errors='coerce').to_numpy()
+
+        matrix_above90 = np.full((len(Index), len(Cols)), np.nan, dtype=float)
+        for i, row_var in enumerate(Index):
+            x = get_series_above90(row_var)
+            for j, col_var in enumerate(Cols):
+                y = get_series_above90(col_var)
+                mask = ~np.isnan(x) & ~np.isnan(y)
+                if mask.sum() >= 2 and np.std(x[mask]) > 0 and np.std(y[mask]) > 0:
+                    r, _ = pearsonr(x[mask], y[mask])
+                    matrix_above90[i, j] = r
+
+        heatmap_df_above90 = pd.DataFrame(matrix_above90, index=Index, columns=Cols)
+        plt.figure(figsize=(10, 8))
+        sns.heatmap(heatmap_df_above90, annot=True, cmap='coolwarm', center=0)
+        plt.title('Correlation Heatmap (Velocity > 90.0)')
+        plt.tight_layout()
+        plt.show()
+
+# Plot the fastest pitch power curve (based on parsed velocity from comments)
+if velocity_series is not None and velocity_series.notna().any():
+    try:
+        fastest_idx = velocity_series.astype(float).idxmax()
+        fastest_row = df.loc[fastest_idx]
+        fastest_pitch_id = int(fastest_row['pitch_id']) if 'pitch_id' in fastest_row else None
+        fastest_vel = float(velocity_series.loc[fastest_idx])
+
+        if fastest_pitch_id is not None:
+            conn2 = sqlite3.connect(db_path)
+            try:
+                ts_fast = pd.read_sql_query(
+                    "SELECT time_point, power_mag, power_all_x, power_all_y, power_all_z FROM TimeSeriesData WHERE pitch_id = ? ORDER BY time_point",
+                    conn2,
+                    params=(fastest_pitch_id,)
+                )
+            finally:
+                conn2.close()
+
+            if len(ts_fast) > 0:
+                # Prefer stored power_mag; fallback to magnitude of power_all components if needed
+                power_series = pd.to_numeric(ts_fast['power_mag'], errors='coerce')
+                if power_series.isna().all():
+                    px = pd.to_numeric(ts_fast['power_all_x'], errors='coerce')
+                    py = pd.to_numeric(ts_fast['power_all_y'], errors='coerce')
+                    pz = pd.to_numeric(ts_fast['power_all_z'], errors='coerce')
+                    power_series = np.sqrt(px.fillna(0)**2 + py.fillna(0)**2 + pz.fillna(0)**2)
+
+                time_series = pd.to_numeric(ts_fast['time_point'], errors='coerce')
+                mask = ~power_series.isna() & ~time_series.isna()
+
+                if mask.sum() >= 2:
+                    plt.figure(figsize=(10, 4))
+                    plt.plot(time_series[mask].to_numpy(), power_series[mask].to_numpy())
+                    plt.xlabel('Time (samples)')
+                    plt.ylabel('Power (W)')
+                    plt.title(f'Fastest Pitch Power Curve (pitch_id={fastest_pitch_id}, ~{fastest_vel:.1f} mph)')
+                    plt.tight_layout()
+                    plt.show()
+    except Exception:
+        pass
